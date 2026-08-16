@@ -14,16 +14,25 @@ from plugin.client import (
     normalize_wallet,
     submit_wallet,
 )
-from plugin.hunter import HuntTimeout
-from plugin.mint_flow import wait_for_allowlist, wait_for_signed_payload
+from plugin.identity import slug_search_list
+from plugin.listing import parse_eth_wei
+from plugin.opensea_drop import (
+    DropRejected,
+    active_stage_watch_message,
+    assert_safe_mint_tx,
+    build_mint_tx,
+    collect_mint_targets,
+    find_drop,
+    tx_value_wei,
+)
 from plugin.proxy import proxy_to_url
+from plugin.rpc import RpcError
+from plugin.txsend import send_prepared_tx, token_id_from_receipt, wait_receipt
 
 PRIMARY_KIND = "account_snapshot"
 MINT_KIND = "account_mint"
 _REGISTER_KEYS = frozenset({"outcome", "followed_x", "task_count"})
-_MINT_KEYS = frozenset(
-    {"outcome", "stage", "minted", "listed", "token_id", "tx_hash"}
-)
+_MINT_KEYS = frozenset({"outcome", "stage", "minted", "token_id", "tx_hash"})
 
 
 class _RunGate:
@@ -81,8 +90,8 @@ class _RandomAccountPause:
 def run(context: HubContext) -> dict[str, Any]:
     if context.action_id == "register_waitlist":
         return _run_register(context)
-    if context.action_id in {"mint_and_dump", "mint_and_fixed", "mint_and_percent"}:
-        return _run_mint_and_list(context)
+    if context.action_id == "mint":
+        return _run_mint(context)
     raise ValueError("unsupported_action")
 
 
@@ -406,21 +415,18 @@ def _process_register(
         return "failed"
 
 
-def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
+def _run_mint(context: HubContext) -> dict[str, Any]:
     timeout_seconds = _int_option(context.options, "timeout_seconds", 30, 5, 120)
     poll_seconds = _int_option(context.options, "poll_interval_seconds", 3, 2, 60)
-    watch_minutes = _int_option(context.options, "watch_minutes", 180, 5, 720)
-    list_mode = {
-        "mint_and_dump": "dump",
-        "mint_and_fixed": "fixed",
-        "mint_and_percent": "percent",
-    }[context.action_id]
-    profit_percent = (
-        _int_option(context.options, "profit_percent", 20, 0, 500)
-        if list_mode == "percent"
-        else 0
-    )
-    fixed_eth = str(context.options.get("list_price_eth", "0")) if list_mode == "fixed" else "0"
+    watch_minutes = _int_option(context.options, "watch_minutes", 720, 5, 10080)
+    collection_slug = _str_option(context.options, "collection_slug", "")
+    try:
+        max_mint_wei = parse_eth_wei(
+            _str_option(context.options, "max_mint_eth", "0"),
+            allow_zero=True,
+        )
+    except ValueError:
+        max_mint_wei = -1
 
     counters = {
         "total": len(context.accounts),
@@ -437,9 +443,35 @@ def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
             "accounts": len(context.accounts),
             "watch_minutes": watch_minutes,
             "poll_interval_seconds": poll_seconds,
-            "list_mode": list_mode,
+            "max_mint_wei": max_mint_wei,
+            "collection_slug": collection_slug,
         },
     )
+    slugs = slug_search_list(collection_slug)
+    if not slugs or max_mint_wei < 0:
+        reason = "no_slug" if not slugs else "invalid_price"
+        message = (
+            "Укажи slug коллекции с OpenSea"
+            if reason == "no_slug"
+            else "Некорректный потолок цены минта"
+        )
+        for account in context.accounts:
+            _finish_mint(
+                context,
+                account,
+                status="blocked",
+                stage="preflight",
+                message=message,
+                result_status="blocked",
+                data=_empty_mint(reason, "preflight"),
+            )
+        return {
+            "total": len(context.accounts),
+            "succeeded": 0,
+            "failed": 0,
+            "blocked": len(context.accounts),
+            "cancelled": 0,
+        }
 
     for account in context.accounts:
         context.check_cancelled()
@@ -472,12 +504,14 @@ def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
     if not ready:
         return counters
 
-    def _watching(snapshot: dict[str, Any] | None = None) -> None:
-        reason = str((snapshot or {}).get("reason") or "")
-        if reason == "unpublished":
-            message = "Коллекция ещё не вышла — наблюдаем за минтом"
+    def _watching(*, extra: str = "") -> None:
+        shown = slugs[0] if slugs else "коллекцию"
+        if max_mint_wei == 0:
+            message = f"Ждём бесплатный WL на {shown}. Public не трогаем"
         else:
-            message = "Наблюдаем за минтом. Ждём открытие WL"
+            message = f"Ждём WL на {shown} не дороже {context.options.get('max_mint_eth', '0')} ETH"
+        if extra:
+            message = extra
         for account in ready:
             context.account_state(
                 account.id,
@@ -489,47 +523,68 @@ def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
 
     lead = ready[0]
     deadline_s = watch_minutes * 60
+    deadline = time.monotonic() + deadline_s
+    done_slugs: set[str] = set()
+    best: dict[str, str] = {}
     _watching()
     try:
-        hunted = wait_for_allowlist(
-            proxy=lead.secret("proxy"),
-            timeout_seconds=timeout_seconds,
-            wallet=normalize_wallet(lead.evm_address),
-            deadline_s=deadline_s,
-            poll_s=poll_seconds,
-            check_cancelled=context.check_cancelled,
-            on_wait=_watching,
-        )
-    except HuntTimeout:
-        for account in ready:
-            _finish_mint(
-                context,
-                account,
-                status="failed",
-                stage="failed",
-                message="Окно WL не открылось до конца ожидания",
-                result_status="failed",
-                data=_empty_mint("timeout", "wait"),
-            )
-            counters["failed"] += 1
-        return counters
-    except ValueError as err:
-        code = str(err)
-        message = _reject_message(code)
-        for account in ready:
-            _finish_mint(
-                context,
-                account,
-                status="blocked",
-                stage="blocked",
-                message=message,
-                result_status="blocked",
-                data=_empty_mint(code, "public" if code == "public_stage" else "ended"),
-            )
-            counters["blocked"] += 1
-        return counters
+        while True:
+            context.check_cancelled()
+            targets = [
+                item
+                for item in collect_mint_targets(
+                    proxy=lead.secret("proxy"),
+                    timeout_seconds=timeout_seconds,
+                    max_mint_wei=max_mint_wei,
+                    slugs=slugs,
+                )
+                if item["slug"] not in done_slugs
+            ]
+            if targets:
+                for target in targets:
+                    slug = str(target["slug"])
+                    _watching(extra=f"Минтим {slug}. Public не трогаем")
+                    outcomes = context.map_accounts(
+                        lambda account, target=target: _mint_one(
+                            context,
+                            account,
+                            slug=str(target["slug"]),
+                            contract=str(target["contract"]),
+                            timeout_seconds=timeout_seconds,
+                            poll_seconds=poll_seconds,
+                            remain_s=max(30.0, deadline - time.monotonic()),
+                            max_mint_wei=max_mint_wei,
+                        ),
+                        accounts=tuple(ready),
+                    )
+                    for account, status in zip(ready, outcomes, strict=True):
+                        if status == "waiting":
+                            continue
+                        if best.get(account.id) != "succeeded":
+                            best[account.id] = status
+                    if any(status == "succeeded" for status in outcomes):
+                        done_slugs.add(slug)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not targets:
+                note = ""
+                try:
+                    note = active_stage_watch_message(
+                        find_drop(
+                            proxy=lead.secret("proxy"),
+                            timeout_seconds=timeout_seconds,
+                            slugs=slugs,
+                        )
+                    )
+                except DropRejected:
+                    note = ""
+                _watching(extra=note)
+                _interruptible_sleep(context, min(float(poll_seconds), remaining))
     except CancelledError:
         for account in ready:
+            if account.id in best:
+                continue
             context.account_state(
                 account.id,
                 status="cancelled",
@@ -537,29 +592,25 @@ def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
                 message="Ожидание минта остановлено",
             )
             counters["cancelled"] += 1
+        for status in best.values():
+            counters[status] = counters.get(status, 0) + 1
         return counters
 
-    slug = str(hunted.get("slug") or "")
-    contract = str(hunted.get("contract") or "")
-    remain = max(30.0, float(deadline_s) / 3)
-
-    def worker(account: HubAccount) -> str:
-        return _mint_one(
+    for account in ready:
+        status = best.get(account.id)
+        if status:
+            counters[status] = counters.get(status, 0) + 1
+            continue
+        _finish_mint(
             context,
             account,
-            slug=slug,
-            contract=contract,
-            timeout_seconds=timeout_seconds,
-            poll_seconds=poll_seconds,
-            remain_s=remain,
-            list_mode=list_mode,
-            profit_percent=profit_percent,
-            fixed_eth=fixed_eth,
+            status="failed",
+            stage="failed",
+            message="Подходящий WL по цене не открылся",
+            result_status="failed",
+            data=_empty_mint("timeout", "wait"),
         )
-
-    outcomes = context.map_accounts(worker, accounts=tuple(ready))
-    for status in outcomes:
-        counters[status] = counters.get(status, 0) + 1
+        counters["failed"] += 1
     return counters
 
 
@@ -572,38 +623,59 @@ def _mint_one(
     timeout_seconds: int,
     poll_seconds: int,
     remain_s: float,
-    list_mode: str,
-    profit_percent: int,
-    fixed_eth: str,
+    max_mint_wei: int = 0,
 ) -> str:
     context.check_cancelled()
+    wallet = normalize_wallet(account.evm_address)
+    proxy = account.secret("proxy")
     context.account_state(
         account.id,
         status="running",
-        stage="automation",
+        stage="Собирает минт",
         progress=0.40,
-        message="Ждём подпись OpenSea на этот кошелёк",
+        message="Берём calldata WL-минта. Сайт OpenSea не открываем",
     )
     try:
-        signed = wait_for_signed_payload(
-            slug=slug,
-            contract=contract,
-            wallet=normalize_wallet(account.evm_address),
-            proxy=account.secret("proxy"),
-            timeout_seconds=timeout_seconds,
-            deadline_s=remain_s,
-            poll_s=poll_seconds,
-            check_cancelled=context.check_cancelled,
-        )
-        if signed is None:
+        if not slug:
             _finish_mint(
                 context,
                 account,
                 status="failed",
                 stage="failed",
-                message="Подпись WL от OpenSea не пришла — минтить public не будем",
+                message="Коллекция ещё без slug — минтить нечего",
                 result_status="failed",
-                data=_empty_mint("no_signature", "allowlist"),
+                data=_empty_mint("no_slug", "allowlist"),
+            )
+            return "failed"
+        try:
+            prepared = build_mint_tx(
+                slug=slug,
+                wallet=wallet,
+                proxy=proxy,
+                timeout_seconds=timeout_seconds,
+            )
+            assert_safe_mint_tx(prepared, contract=contract)
+            if tx_value_wei(prepared) > max_mint_wei:
+                raise DropRejected("mint_too_expensive")
+        except DropRejected as err:
+            code = str(err)
+            if code in {"not_eligible", "drop_inactive"}:
+                context.account_state(
+                    account.id,
+                    status="running",
+                    stage="Наблюдает за минтом",
+                    progress=0.18,
+                    message="Эта стадия не для нас. Ждём свой WL",
+                )
+                return "waiting"
+            _finish_mint(
+                context,
+                account,
+                status="failed",
+                stage="failed",
+                message=_reject_message(code),
+                result_status="failed",
+                data=_empty_mint(code, "allowlist"),
             )
             return "failed"
 
@@ -611,19 +683,61 @@ def _mint_one(
         context.account_state(
             account.id,
             status="running",
-            stage="submitting",
+            stage="Минтит ончейн",
             progress=0.70,
-            message="Минтим по WL и ставим ордер",
+            message="Подписываем и шлём минт в сеть",
         )
-        del signed, list_mode, profit_percent, fixed_eth
+        tx_hash = send_prepared_tx(
+            private_key=account.secret("evm_private_key"),
+            to=prepared["to"],
+            data=prepared["data"],
+            value=prepared["value"],
+            proxy=proxy,
+            timeout_seconds=timeout_seconds,
+        )
+        receipt = wait_receipt(
+            tx_hash=tx_hash,
+            proxy=proxy,
+            timeout_seconds=timeout_seconds,
+        )
+        if str(receipt.get("status") or "").lower() in {"0x0", "0"}:
+            _finish_mint(
+                context,
+                account,
+                status="failed",
+                stage="failed",
+                message="Минт ревертнулся в сети",
+                result_status="failed",
+                data={**_empty_mint("reverted", "mint"), "tx_hash": tx_hash},
+            )
+            return "failed"
+        token_id = token_id_from_receipt(receipt)
+        _finish_mint(
+            context,
+            account,
+            status="succeeded",
+            stage="completed",
+            message="Сминтили ончейн",
+            result_status="succeeded",
+            data={
+                "outcome": "minted",
+                "stage": "mint",
+                "minted": True,
+                "token_id": token_id,
+                "tx_hash": tx_hash,
+            },
+            progress=1.0,
+        )
+        return "succeeded"
+    except RpcError:
         _finish_mint(
             context,
             account,
             status="failed",
             stage="failed",
-            message="Контракт найден, но формат mintSigned ещё не закреплён. Нужен HAR",
+            message="Сеть не приняла транзакцию",
             result_status="failed",
-            data=_empty_mint("mint_payload_unknown", "allowlist"),
+            data=_empty_mint("rpc_error", "mint"),
         )
         return "failed"
     except CancelledError:
@@ -652,7 +766,6 @@ def _empty_mint(outcome: str, stage: str) -> dict[str, Any]:
         "outcome": outcome,
         "stage": stage,
         "minted": False,
-        "listed": False,
         "token_id": "",
         "tx_hash": "",
     }
@@ -785,9 +898,20 @@ def _reject_message(code: str) -> str:
         "public_stage": "Открыт public. WL-минт не отправляем",
         "stage_ended": "Окно минта уже закрыто",
         "hunt_timeout": "Окно WL не открылось до конца ожидания",
-        "no_signature": "Нет подписи OpenSea на этот кошелёк",
-        "mint_payload_unknown": "Формат минта ещё не закреплён",
-        "wrong_chain": "RPC вернул не Robinhood Chain",
+        "api_key": "OpenSea не выдала ключ API",
+        "drop_request": "Не удалось прочитать drop на OpenSea",
+        "mint_request": "OpenSea не собрала транзакцию минта",
+        "drop_inactive": "Drop ещё не активен",
+        "not_eligible": "Кошелёк не в allowlist этой стадии",
+        "bad_target": "OpenSea вернула чужой контракт — не шлём",
+        "bad_calldata": "OpenSea вернула пустой calldata",
+        "public_calldata": "Это public-минт. Не отправляем",
+        "wrong_chain": "Это не Robinhood Chain",
+        "no_slug": "Нет slug коллекции",
+        "reverted": "Минт ревертнулся в сети",
+        "rpc_error": "RPC не принял транзакцию",
+        "mint_too_expensive": "Цена WL выше потолка",
+        "invalid_price": "Некорректный потолок цены минта",
     }
     return mapping.get(code, "Заявка не принята")
 
@@ -834,6 +958,17 @@ def _int_option(
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"invalid_{name}")
     if not low <= value <= high:
+        raise ValueError(f"invalid_{name}")
+    return value
+
+
+
+def _str_option(options: dict[str, Any], name: str, default: str) -> str:
+    value = options.get(name, default)
+    if not isinstance(value, str):
+        raise ValueError(f"invalid_{name}")
+    value = value.strip()
+    if not value:
         raise ValueError(f"invalid_{name}")
     return value
 
