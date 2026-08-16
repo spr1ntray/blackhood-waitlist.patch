@@ -1,0 +1,320 @@
+{
+  "$schema": "https://soft-hub.local/schemas/plugin-v1.json",
+  "schema_version": 1,
+  "contract_version": "SH-SOFTWARE-0.6/4",
+  "id": "io.sprintray.blackhood-waitlist",
+  "name": "BLACK Waitlist",
+  "version": "1.1.0",
+  "description": "Waitlist BLACK: регистрация кошельков по цепи Hub. На каждый кошелёк — свой proxy.",
+  "author": "sprintray",
+  "presentation": {
+    "display_name": "BLACK Waitlist",
+    "description": "Записывает кошельки в waitlist BLACK через proxy. Квесты follow/like/comment/repost закрываются без Twitter. Аккаунты идут строго по реферальной цепи Hub: сначала родители, потом дети. На один кошелёк — свой proxy. Повтор уже записанного адреса считается успехом.",
+    "assets": {
+      "icon": "assets/icon.png",
+      "image": "assets/image.png"
+    }
+  },
+  "catalog": {
+    "sections": ["nft"]
+  },
+  "compatibility": {
+    "hub": ">=0.6.15",
+    "python": ">=3.12,<3.13",
+    "os": ["darwin"]
+  },
+  "runtime": {
+    "type": "python",
+    "entrypoint": "plugin.main:run",
+    "protocol": "soft-hub-jsonl/1",
+    "state_model": "externally_reconciled",
+    "requirements": "requirements.txt",
+    "safe_stop": true,
+    "heartbeat_seconds": 15
+  },
+  "permissions": {
+    "secrets": ["proxy"],
+    "network": ["black-api-pjb3.onrender.com", "www.blackhood.xyz"],
+    "chains": [],
+    "financial_risk": "none",
+    "browser": false,
+    "local_services": []
+  },
+  "actions": [
+    {
+      "id": "register_waitlist",
+      "name": "Записать в waitlist",
+      "description": "Закрывает квесты и отправляет кошелёк в waitlist BLACK. Дети ждут родителей по цепи Hub.",
+      "risk": "external_write",
+      "account_mode": "one_or_more",
+      "permissions": {
+        "secrets": ["proxy"]
+      },
+      "resources": {
+        "account": ["proxy"],
+        "settings": []
+      },
+      "referral": {
+        "mode": "project_runtime",
+        "parent_required": false,
+        "parent_access": "shared_read",
+        "permissions": {
+          "secrets": []
+        },
+        "resources": {
+          "account": []
+        }
+      },
+      "output": {
+        "mode": "account_table",
+        "title": "Регистрация BLACK",
+        "primary_kind": "account_snapshot",
+        "columns": [
+          {
+            "key": "outcome",
+            "title": "Итог",
+            "type": "string"
+          },
+          {
+            "key": "followed_x",
+            "title": "Квесты",
+            "type": "boolean"
+          },
+          {
+            "key": "task_count",
+            "title": "Квестов",
+            "type": "integer",
+            "aggregate": "max"
+          }
+        ]
+      },
+      "options": {
+        "type": "object",
+        "properties": {
+          "account_concurrency": {
+            "type": "integer",
+            "title": "Параллельные аккаунты",
+            "description": "Сколько профилей одного уровня цепи обрабатываются сразу. Между уровнями — пауза. Один кошелёк всегда идёт через свой proxy.",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 20,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Выполнение",
+              "order": 0,
+              "unit": "аккаунтов"
+            }
+          },
+          "account_pause_min_ms": {
+            "type": "integer",
+            "title": "Пауза аккаунта",
+            "description": "Случайная пауза перед каждым кошельком. Нижняя и верхняя границы задают диапазон.",
+            "default": 800,
+            "minimum": 0,
+            "maximum": 30000,
+            "multipleOf": 50,
+            "x-ui": {
+              "group": "Темп",
+              "order": 10,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "account_pause",
+                "role": "from"
+              }
+            }
+          },
+          "account_pause_max_ms": {
+            "type": "integer",
+            "title": "Пауза аккаунта",
+            "description": "Случайная пауза перед каждым кошельком. Нижняя и верхняя границы задают диапазон.",
+            "default": 2000,
+            "minimum": 0,
+            "maximum": 30000,
+            "multipleOf": 50,
+            "x-ui": {
+              "group": "Темп",
+              "order": 20,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "account_pause",
+                "role": "to"
+              }
+            }
+          },
+          "level_pause_min_ms": {
+            "type": "integer",
+            "title": "Пауза уровня",
+            "description": "Случайная пауза после родителей перед детьми. Нижняя и верхняя границы задают диапазон.",
+            "default": 1500,
+            "minimum": 0,
+            "maximum": 60000,
+            "multipleOf": 100,
+            "x-ui": {
+              "group": "Темп",
+              "order": 30,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "level_pause",
+                "role": "from"
+              }
+            }
+          },
+          "level_pause_max_ms": {
+            "type": "integer",
+            "title": "Пауза уровня",
+            "description": "Случайная пауза после родителей перед детьми. Нижняя и верхняя границы задают диапазон.",
+            "default": 3500,
+            "minimum": 0,
+            "maximum": 60000,
+            "multipleOf": 100,
+            "x-ui": {
+              "group": "Темп",
+              "order": 40,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "level_pause",
+                "role": "to"
+              }
+            }
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "Таймаут запроса",
+            "description": "Фиксированный сетевой таймаут proxy и API BLACK. Безопасное значение — 30.",
+            "default": 30,
+            "minimum": 5,
+            "maximum": 120,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Сеть",
+              "order": 50,
+              "unit": "сек",
+              "advanced": true
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "inspect",
+      "name": "Проверить аккаунты",
+      "description": "Через proxy каждого аккаунта читает API BLACK и список квестов. Ничего не записывает.",
+      "risk": "read",
+      "account_mode": "one_or_more",
+      "permissions": {
+        "secrets": ["proxy"]
+      },
+      "resources": {
+        "account": ["proxy"],
+        "settings": []
+      },
+      "output": {
+        "mode": "account_table",
+        "title": "Доступ BLACK",
+        "primary_kind": "account_snapshot",
+        "columns": [
+          {
+            "key": "outcome",
+            "title": "Итог",
+            "type": "string"
+          },
+          {
+            "key": "api_ok",
+            "title": "API",
+            "type": "boolean"
+          },
+          {
+            "key": "task_count",
+            "title": "Квестов",
+            "type": "integer",
+            "aggregate": "max"
+          }
+        ]
+      },
+      "options": {
+        "type": "object",
+        "properties": {
+          "account_concurrency": {
+            "type": "integer",
+            "title": "Параллельные аккаунты",
+            "description": "Сколько профилей проверять одновременно.",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 20,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Выполнение",
+              "order": 0,
+              "unit": "аккаунтов"
+            }
+          },
+          "account_pause_min_ms": {
+            "type": "integer",
+            "title": "Пауза аккаунта",
+            "description": "Случайная пауза перед каждым аккаунтом. Нижняя и верхняя границы задают диапазон.",
+            "default": 200,
+            "minimum": 0,
+            "maximum": 30000,
+            "multipleOf": 50,
+            "x-ui": {
+              "group": "Темп",
+              "order": 10,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "account_pause",
+                "role": "from"
+              }
+            }
+          },
+          "account_pause_max_ms": {
+            "type": "integer",
+            "title": "Пауза аккаунта",
+            "description": "Случайная пауза перед каждым аккаунтом. Нижняя и верхняя границы задают диапазон.",
+            "default": 800,
+            "minimum": 0,
+            "maximum": 30000,
+            "multipleOf": 50,
+            "x-ui": {
+              "group": "Темп",
+              "order": 20,
+              "unit": "мс",
+              "control": "dual_range",
+              "range": {
+                "id": "account_pause",
+                "role": "to"
+              }
+            }
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "Таймаут запроса",
+            "description": "Фиксированный сетевой таймаут proxy и API BLACK. Безопасное значение — 30.",
+            "default": 30,
+            "minimum": 5,
+            "maximum": 120,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Сеть",
+              "order": 30,
+              "unit": "сек",
+              "advanced": true
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui": {
+    "accent": "#D8D5CD",
+    "monogram": "BL"
+  }
+}
