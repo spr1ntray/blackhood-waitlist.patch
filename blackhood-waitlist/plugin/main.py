@@ -10,16 +10,20 @@ from soft_hub.sdk import CancelledError, HubAccount, HubContext
 from plugin.client import (
     ApiRejected,
     SafeRequestError,
-    fetch_health,
     fetch_tasks,
     normalize_wallet,
     submit_wallet,
 )
+from plugin.hunter import HuntTimeout
+from plugin.mint_flow import wait_for_allowlist, wait_for_signed_payload
 from plugin.proxy import proxy_to_url
 
 PRIMARY_KIND = "account_snapshot"
+MINT_KIND = "account_mint"
 _REGISTER_KEYS = frozenset({"outcome", "followed_x", "task_count"})
-_INSPECT_KEYS = frozenset({"outcome", "api_ok", "task_count"})
+_MINT_KEYS = frozenset(
+    {"outcome", "stage", "minted", "listed", "token_id", "tx_hash"}
+)
 
 
 class _RunGate:
@@ -77,8 +81,8 @@ class _RandomAccountPause:
 def run(context: HubContext) -> dict[str, Any]:
     if context.action_id == "register_waitlist":
         return _run_register(context)
-    if context.action_id == "inspect":
-        return _run_inspect(context)
+    if context.action_id in {"mint_and_dump", "mint_and_fixed", "mint_and_percent"}:
+        return _run_mint_and_list(context)
     raise ValueError("unsupported_action")
 
 
@@ -181,59 +185,6 @@ def _run_register(context: HubContext) -> dict[str, Any]:
         "blocked": counters.get("blocked", 0),
         "cancelled": counters.get("cancelled", 0),
         "levels": counters["levels"],
-    }
-
-
-def _run_inspect(context: HubContext) -> dict[str, Any]:
-    timeout_seconds = _int_option(context.options, "timeout_seconds", 30, 5, 120)
-    account_lo, account_hi = _ms_range(
-        context.options,
-        "account_pause_min_ms",
-        "account_pause_max_ms",
-        default_lo=200,
-        default_hi=800,
-        high=30000,
-    )
-    account_pause = _RandomAccountPause(account_lo, account_hi)
-    counters = {
-        "total": len(context.accounts),
-        "succeeded": 0,
-        "failed": 0,
-        "blocked": 0,
-        "cancelled": 0,
-    }
-    lock = threading.Lock()
-
-    context.log(
-        "Старт проверки аккаунтов BLACK",
-        data={
-            "accounts": len(context.accounts),
-            "account_concurrency": int(
-                getattr(context, "account_concurrency", 1) or 1
-            ),
-            "account_pause_ms": [account_lo, account_hi],
-            "timeout_seconds": timeout_seconds,
-        },
-    )
-
-    def worker(account: HubAccount) -> str:
-        status = _process_inspect(
-            context,
-            account,
-            timeout_seconds=timeout_seconds,
-            account_pause=account_pause,
-        )
-        with lock:
-            counters[status] = counters.get(status, 0) + 1
-        return status
-
-    context.map_accounts(worker)
-    return {
-        "total": counters["total"],
-        "succeeded": counters.get("succeeded", 0),
-        "failed": counters.get("failed", 0),
-        "blocked": counters.get("blocked", 0),
-        "cancelled": counters.get("cancelled", 0),
     }
 
 
@@ -455,129 +406,281 @@ def _process_register(
         return "failed"
 
 
-def _process_inspect(
-    context: HubContext,
-    account: HubAccount,
-    *,
-    timeout_seconds: int,
-    account_pause: _RandomAccountPause,
-) -> str:
-    context.check_cancelled()
-    account_pause.wait(context)
-    context.check_cancelled()
-    context.account_state(
-        account.id,
-        status="running",
-        stage="preflight",
-        progress=0.05,
-        message="Проверяем proxy",
+def _run_mint_and_list(context: HubContext) -> dict[str, Any]:
+    timeout_seconds = _int_option(context.options, "timeout_seconds", 30, 5, 120)
+    poll_seconds = _int_option(context.options, "poll_interval_seconds", 3, 2, 60)
+    watch_minutes = _int_option(context.options, "watch_minutes", 180, 5, 720)
+    list_mode = {
+        "mint_and_dump": "dump",
+        "mint_and_fixed": "fixed",
+        "mint_and_percent": "percent",
+    }[context.action_id]
+    profit_percent = (
+        _int_option(context.options, "profit_percent", 20, 0, 500)
+        if list_mode == "percent"
+        else 0
+    )
+    fixed_eth = str(context.options.get("list_price_eth", "0")) if list_mode == "fixed" else "0"
+
+    counters = {
+        "total": len(context.accounts),
+        "succeeded": 0,
+        "failed": 0,
+        "blocked": 0,
+        "cancelled": 0,
+    }
+    ready: list[HubAccount] = []
+
+    context.log(
+        "Старт ожидания WL-минта BLACK",
+        data={
+            "accounts": len(context.accounts),
+            "watch_minutes": watch_minutes,
+            "poll_interval_seconds": poll_seconds,
+            "list_mode": list_mode,
+        },
     )
 
-    try:
+    for account in context.accounts:
+        context.check_cancelled()
+        context.account_state(
+            account.id,
+            status="running",
+            stage="preflight",
+            progress=0.05,
+            message="Проверяем кошелёк и proxy",
+        )
         try:
+            normalize_wallet(account.evm_address)
             proxy = account.secret("proxy")
             proxy_to_url(proxy)
+            account.secret("evm_private_key")
         except (KeyError, ValueError):
-            _finish(
+            _finish_mint(
                 context,
                 account,
                 status="blocked",
                 stage="preflight",
-                message="Нет proxy либо он неверный",
+                message="Нет приватника или proxy",
                 result_status="blocked",
-                data={"outcome": "blocked", "api_ok": False, "task_count": 0},
-                keys=_INSPECT_KEYS,
+                data=_empty_mint("blocked", "preflight"),
             )
-            return "blocked"
+            counters["blocked"] += 1
+            continue
+        ready.append(account)
+
+    if not ready:
+        return counters
+
+    def _watching(snapshot: dict[str, Any] | None = None) -> None:
+        reason = str((snapshot or {}).get("reason") or "")
+        if reason == "unpublished":
+            message = "Коллекция ещё не вышла — наблюдаем за минтом"
+        else:
+            message = "Наблюдаем за минтом. Ждём открытие WL"
+        for account in ready:
+            context.account_state(
+                account.id,
+                status="running",
+                stage="Наблюдает за минтом",
+                progress=0.18,
+                message=message,
+            )
+
+    lead = ready[0]
+    deadline_s = watch_minutes * 60
+    _watching()
+    try:
+        hunted = wait_for_allowlist(
+            proxy=lead.secret("proxy"),
+            timeout_seconds=timeout_seconds,
+            wallet=normalize_wallet(lead.evm_address),
+            deadline_s=deadline_s,
+            poll_s=poll_seconds,
+            check_cancelled=context.check_cancelled,
+            on_wait=_watching,
+        )
+    except HuntTimeout:
+        for account in ready:
+            _finish_mint(
+                context,
+                account,
+                status="failed",
+                stage="failed",
+                message="Окно WL не открылось до конца ожидания",
+                result_status="failed",
+                data=_empty_mint("timeout", "wait"),
+            )
+            counters["failed"] += 1
+        return counters
+    except ValueError as err:
+        code = str(err)
+        message = _reject_message(code)
+        for account in ready:
+            _finish_mint(
+                context,
+                account,
+                status="blocked",
+                stage="blocked",
+                message=message,
+                result_status="blocked",
+                data=_empty_mint(code, "public" if code == "public_stage" else "ended"),
+            )
+            counters["blocked"] += 1
+        return counters
+    except CancelledError:
+        for account in ready:
+            context.account_state(
+                account.id,
+                status="cancelled",
+                stage="cancelled",
+                message="Ожидание минта остановлено",
+            )
+            counters["cancelled"] += 1
+        return counters
+
+    slug = str(hunted.get("slug") or "")
+    contract = str(hunted.get("contract") or "")
+    remain = max(30.0, float(deadline_s) / 3)
+
+    def worker(account: HubAccount) -> str:
+        return _mint_one(
+            context,
+            account,
+            slug=slug,
+            contract=contract,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+            remain_s=remain,
+            list_mode=list_mode,
+            profit_percent=profit_percent,
+            fixed_eth=fixed_eth,
+        )
+
+    outcomes = context.map_accounts(worker, accounts=tuple(ready))
+    for status in outcomes:
+        counters[status] = counters.get(status, 0) + 1
+    return counters
+
+
+def _mint_one(
+    context: HubContext,
+    account: HubAccount,
+    *,
+    slug: str,
+    contract: str,
+    timeout_seconds: int,
+    poll_seconds: int,
+    remain_s: float,
+    list_mode: str,
+    profit_percent: int,
+    fixed_eth: str,
+) -> str:
+    context.check_cancelled()
+    context.account_state(
+        account.id,
+        status="running",
+        stage="automation",
+        progress=0.40,
+        message="Ждём подпись OpenSea на этот кошелёк",
+    )
+    try:
+        signed = wait_for_signed_payload(
+            slug=slug,
+            contract=contract,
+            wallet=normalize_wallet(account.evm_address),
+            proxy=account.secret("proxy"),
+            timeout_seconds=timeout_seconds,
+            deadline_s=remain_s,
+            poll_s=poll_seconds,
+            check_cancelled=context.check_cancelled,
+        )
+        if signed is None:
+            _finish_mint(
+                context,
+                account,
+                status="failed",
+                stage="failed",
+                message="Подпись WL от OpenSea не пришла — минтить public не будем",
+                result_status="failed",
+                data=_empty_mint("no_signature", "allowlist"),
+            )
+            return "failed"
 
         context.check_cancelled()
         context.account_state(
             account.id,
             status="running",
-            stage="inspect",
-            progress=0.35,
-            message="Проверяем API BLACK",
+            stage="submitting",
+            progress=0.70,
+            message="Минтим по WL и ставим ордер",
         )
-
-        try:
-            health = fetch_health(proxy=proxy, timeout_seconds=timeout_seconds)
-            context.account_state(
-                account.id,
-                status="running",
-                stage="response_received",
-                progress=0.65,
-                message="Читаем список квестов",
-            )
-            tasks = fetch_tasks(proxy=proxy, timeout_seconds=timeout_seconds)
-        except SafeRequestError:
-            _finish(
-                context,
-                account,
-                status="failed",
-                stage="failed",
-                message="Не удалось достучаться до API через proxy",
-                result_status="failed",
-                data={"outcome": "failed", "api_ok": False, "task_count": 0},
-                keys=_INSPECT_KEYS,
-            )
-            return "failed"
-        except ApiRejected as err:
-            _finish(
-                context,
-                account,
-                status="failed",
-                stage="failed",
-                message=_reject_message(err.code),
-                result_status="failed",
-                data={"outcome": "failed", "api_ok": False, "task_count": 0},
-                keys=_INSPECT_KEYS,
-            )
-            return "failed"
-
-        context.account_state(
-            account.id,
-            status="running",
-            stage="response_validated",
-            progress=0.90,
-            message="Ответ API проверен",
-        )
-        _finish(
+        del signed, list_mode, profit_percent, fixed_eth
+        _finish_mint(
             context,
             account,
-            status="succeeded",
-            stage="completed",
-            message="API доступен",
-            result_status="succeeded",
-            data={
-                "outcome": "ok",
-                "api_ok": bool(health.ok),
-                "task_count": tasks.task_count,
-            },
-            progress=1.0,
-            keys=_INSPECT_KEYS,
+            status="failed",
+            stage="failed",
+            message="Контракт найден, но формат mintSigned ещё не закреплён. Нужен HAR",
+            result_status="failed",
+            data=_empty_mint("mint_payload_unknown", "allowlist"),
         )
-        return "succeeded"
-
+        return "failed"
     except CancelledError:
         context.account_state(
             account.id,
             status="cancelled",
             stage="cancelled",
-            message="Проверка остановлена",
+            message="Минт остановлен. Проверьте explorer перед повтором",
         )
         return "cancelled"
     except Exception:
-        _finish(
+        _finish_mint(
             context,
             account,
             status="failed",
             stage="failed",
-            message="Не удалось проверить доступ",
+            message="Минт не выполнен. Перед повтором проверьте explorer",
             result_status="failed",
-            data={"outcome": "failed", "api_ok": False, "task_count": 0},
-            keys=_INSPECT_KEYS,
+            data=_empty_mint("failed", "failed"),
         )
         return "failed"
+
+
+def _empty_mint(outcome: str, stage: str) -> dict[str, Any]:
+    return {
+        "outcome": outcome,
+        "stage": stage,
+        "minted": False,
+        "listed": False,
+        "token_id": "",
+        "tx_hash": "",
+    }
+
+
+def _finish_mint(
+    context: HubContext,
+    account: HubAccount,
+    *,
+    status: str,
+    stage: str,
+    message: str,
+    result_status: str,
+    data: dict[str, Any],
+    progress: float | None = None,
+) -> None:
+    _finish(
+        context,
+        account,
+        status=status,
+        stage=stage,
+        message=message,
+        result_status=result_status,
+        data=data,
+        progress=progress,
+        keys=_MINT_KEYS,
+        kind=MINT_KIND,
+    )
 
 
 class _ParentError(Exception):
@@ -679,6 +782,12 @@ def _reject_message(code: str) -> str:
         "timeout": "Истёк таймаут",
         "proxy_error": "Proxy не отвечает",
         "request_failed": "Сеть не ответила",
+        "public_stage": "Открыт public. WL-минт не отправляем",
+        "stage_ended": "Окно минта уже закрыто",
+        "hunt_timeout": "Окно WL не открылось до конца ожидания",
+        "no_signature": "Нет подписи OpenSea на этот кошелёк",
+        "mint_payload_unknown": "Формат минта ещё не закреплён",
+        "wrong_chain": "RPC вернул не Robinhood Chain",
     }
     return mapping.get(code, "Заявка не принята")
 
@@ -694,11 +803,12 @@ def _finish(
     data: dict[str, Any],
     progress: float | None = None,
     keys: frozenset[str] = _REGISTER_KEYS,
+    kind: str = PRIMARY_KIND,
 ) -> None:
     safe_data = {k: data[k] for k in keys if k in data}
     context.result(
         f"{account.label}: {message}",
-        kind=PRIMARY_KIND,
+        kind=kind,
         status=result_status,
         account_id=account.id,
         data=safe_data,

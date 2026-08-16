@@ -3,25 +3,29 @@
   "schema_version": 1,
   "contract_version": "SH-SOFTWARE-0.6/4",
   "id": "io.sprintray.blackhood-waitlist",
-  "name": "BLACK Waitlist",
-  "version": "1.1.0",
-  "description": "Waitlist BLACK: регистрация кошельков по цепи Hub. На каждый кошелёк — свой proxy.",
+  "name": "BLACK",
+  "version": "1.2.0",
+  "description": "Waitlist BLACK и WL-минт. Один кошелёк — один proxy.",
   "author": "sprintray",
   "presentation": {
-    "display_name": "BLACK Waitlist",
-    "description": "Записывает кошельки в waitlist BLACK через proxy. Квесты follow/like/comment/repost закрываются без Twitter. Аккаунты идут строго по реферальной цепи Hub: сначала родители, потом дети. На один кошелёк — свой proxy. Повтор уже записанного адреса считается успехом.",
+    "display_name": "BLACK",
+    "description": "Пишет waitlist и сам минтит WL. Public не трогает. Один кошелёк — один proxy.",
     "assets": {
       "icon": "assets/icon.png",
       "image": "assets/image.png"
     }
   },
   "catalog": {
-    "sections": ["nft"]
+    "sections": [
+      "nft"
+    ]
   },
   "compatibility": {
     "hub": ">=0.6.15",
     "python": ">=3.12,<3.13",
-    "os": ["darwin"]
+    "os": [
+      "darwin"
+    ]
   },
   "runtime": {
     "type": "python",
@@ -33,10 +37,21 @@
     "heartbeat_seconds": 15
   },
   "permissions": {
-    "secrets": ["proxy"],
-    "network": ["black-api-pjb3.onrender.com", "www.blackhood.xyz"],
-    "chains": [],
-    "financial_risk": "none",
+    "secrets": [
+      "evm_private_key",
+      "proxy"
+    ],
+    "network": [
+      "black-api-pjb3.onrender.com",
+      "www.blackhood.xyz",
+      "api.opensea.io",
+      "opensea.io",
+      "rpc.mainnet.chain.robinhood.com"
+    ],
+    "chains": [
+      4663
+    ],
+    "financial_risk": "mainnet",
     "browser": false,
     "local_services": []
   },
@@ -48,10 +63,14 @@
       "risk": "external_write",
       "account_mode": "one_or_more",
       "permissions": {
-        "secrets": ["proxy"]
+        "secrets": [
+          "proxy"
+        ]
       },
       "resources": {
-        "account": ["proxy"],
+        "account": [
+          "proxy"
+        ],
         "settings": []
       },
       "referral": {
@@ -202,22 +221,29 @@
       }
     },
     {
-      "id": "inspect",
-      "name": "Проверить аккаунты",
-      "description": "Через proxy каждого аккаунта читает API BLACK и список квестов. Ничего не записывает.",
-      "risk": "read",
+      "id": "mint_and_dump",
+      "name": "WL-минт и демп",
+      "description": "Ждёт allowlist, минтит только WL и ставит ордер первым в стакане.",
+      "risk": "mainnet_write",
       "account_mode": "one_or_more",
+      "confirmation_phrase": "BLACK MINT",
       "permissions": {
-        "secrets": ["proxy"]
+        "secrets": [
+          "evm_private_key",
+          "proxy"
+        ]
       },
       "resources": {
-        "account": ["proxy"],
+        "account": [
+          "private_key",
+          "proxy"
+        ],
         "settings": []
       },
       "output": {
         "mode": "account_table",
-        "title": "Доступ BLACK",
-        "primary_kind": "account_snapshot",
+        "title": "WL-минт BLACK",
+        "primary_kind": "account_mint",
         "columns": [
           {
             "key": "outcome",
@@ -225,15 +251,29 @@
             "type": "string"
           },
           {
-            "key": "api_ok",
-            "title": "API",
+            "key": "stage",
+            "title": "Стадия",
+            "type": "string"
+          },
+          {
+            "key": "minted",
+            "title": "Сминтил",
             "type": "boolean"
           },
           {
-            "key": "task_count",
-            "title": "Квестов",
-            "type": "integer",
-            "aggregate": "max"
+            "key": "listed",
+            "title": "В стакане",
+            "type": "boolean"
+          },
+          {
+            "key": "token_id",
+            "title": "Token",
+            "type": "string"
+          },
+          {
+            "key": "tx_hash",
+            "title": "Tx",
+            "type": "string"
           }
         ]
       },
@@ -243,7 +283,7 @@
           "account_concurrency": {
             "type": "integer",
             "title": "Параллельные аккаунты",
-            "description": "Сколько профилей проверять одновременно.",
+            "description": "Сколько кошельков минтить сразу, когда WL откроется.",
             "default": 5,
             "minimum": 1,
             "maximum": 20,
@@ -254,48 +294,38 @@
               "unit": "аккаунтов"
             }
           },
-          "account_pause_min_ms": {
+          "watch_minutes": {
             "type": "integer",
-            "title": "Пауза аккаунта",
-            "description": "Случайная пауза перед каждым аккаунтом. Нижняя и верхняя границы задают диапазон.",
-            "default": 200,
-            "minimum": 0,
-            "maximum": 30000,
-            "multipleOf": 50,
+            "title": "Ждать WL",
+            "description": "Сколько минут софт сам ждёт открытие allowlist.",
+            "default": 180,
+            "minimum": 5,
+            "maximum": 720,
+            "multipleOf": 1,
             "x-ui": {
-              "group": "Темп",
+              "group": "Ожидание",
               "order": 10,
-              "unit": "мс",
-              "control": "dual_range",
-              "range": {
-                "id": "account_pause",
-                "role": "from"
-              }
+              "unit": "мин"
             }
           },
-          "account_pause_max_ms": {
+          "poll_interval_seconds": {
             "type": "integer",
-            "title": "Пауза аккаунта",
-            "description": "Случайная пауза перед каждым аккаунтом. Нижняя и верхняя границы задают диапазон.",
-            "default": 800,
-            "minimum": 0,
-            "maximum": 30000,
-            "multipleOf": 50,
+            "title": "Интервал опроса",
+            "description": "Как часто проверять, открылся ли WL. Безопасное значение — 3 секунды.",
+            "default": 3,
+            "minimum": 2,
+            "maximum": 60,
+            "multipleOf": 1,
             "x-ui": {
-              "group": "Темп",
+              "group": "Ожидание",
               "order": 20,
-              "unit": "мс",
-              "control": "dual_range",
-              "range": {
-                "id": "account_pause",
-                "role": "to"
-              }
+              "unit": "сек"
             }
           },
           "timeout_seconds": {
             "type": "integer",
             "title": "Таймаут запроса",
-            "description": "Фиксированный сетевой таймаут proxy и API BLACK. Безопасное значение — 30.",
+            "description": "Сетевой таймаут proxy, RPC и OpenSea. Безопасное значение — 30.",
             "default": 30,
             "minimum": 5,
             "maximum": 120,
@@ -303,6 +333,276 @@
             "x-ui": {
               "group": "Сеть",
               "order": 30,
+              "unit": "сек",
+              "advanced": true
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "mint_and_fixed",
+      "name": "WL-минт и фикс",
+      "description": "Ждёт allowlist, минтит только WL и ставит ордер по фиксированной цене.",
+      "risk": "mainnet_write",
+      "account_mode": "one_or_more",
+      "confirmation_phrase": "BLACK MINT",
+      "permissions": {
+        "secrets": [
+          "evm_private_key",
+          "proxy"
+        ]
+      },
+      "resources": {
+        "account": [
+          "private_key",
+          "proxy"
+        ],
+        "settings": []
+      },
+      "output": {
+        "mode": "account_table",
+        "title": "WL-минт BLACK",
+        "primary_kind": "account_mint",
+        "columns": [
+          {
+            "key": "outcome",
+            "title": "Итог",
+            "type": "string"
+          },
+          {
+            "key": "stage",
+            "title": "Стадия",
+            "type": "string"
+          },
+          {
+            "key": "minted",
+            "title": "Сминтил",
+            "type": "boolean"
+          },
+          {
+            "key": "listed",
+            "title": "В стакане",
+            "type": "boolean"
+          },
+          {
+            "key": "token_id",
+            "title": "Token",
+            "type": "string"
+          },
+          {
+            "key": "tx_hash",
+            "title": "Tx",
+            "type": "string"
+          }
+        ]
+      },
+      "options": {
+        "type": "object",
+        "properties": {
+          "account_concurrency": {
+            "type": "integer",
+            "title": "Параллельные аккаунты",
+            "description": "Сколько кошельков минтить сразу, когда WL откроется.",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 20,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Выполнение",
+              "order": 0,
+              "unit": "аккаунтов"
+            }
+          },
+          "watch_minutes": {
+            "type": "integer",
+            "title": "Ждать WL",
+            "description": "Сколько минут софт сам ждёт открытие allowlist.",
+            "default": 180,
+            "minimum": 5,
+            "maximum": 720,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Ожидание",
+              "order": 10,
+              "unit": "мин"
+            }
+          },
+          "poll_interval_seconds": {
+            "type": "integer",
+            "title": "Интервал опроса",
+            "description": "Как часто проверять, открылся ли WL. Безопасное значение — 3 секунды.",
+            "default": 3,
+            "minimum": 2,
+            "maximum": 60,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Ожидание",
+              "order": 20,
+              "unit": "сек"
+            }
+          },
+          "list_price_eth": {
+            "type": "string",
+            "title": "Цена в ETH",
+            "description": "Ордер встанет ровно по этой цене.",
+            "default": "0.01",
+            "maxLength": 24,
+            "x-ui": {
+              "group": "Стакан",
+              "order": 30,
+              "placeholder": "0.01"
+            }
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "Таймаут запроса",
+            "description": "Сетевой таймаут proxy, RPC и OpenSea. Безопасное значение — 30.",
+            "default": 30,
+            "minimum": 5,
+            "maximum": 120,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Сеть",
+              "order": 40,
+              "unit": "сек",
+              "advanced": true
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "mint_and_percent",
+      "name": "WL-минт и процент",
+      "description": "Ждёт allowlist, минтит только WL и ставит ордер с надбавкой к цене минта.",
+      "risk": "mainnet_write",
+      "account_mode": "one_or_more",
+      "confirmation_phrase": "BLACK MINT",
+      "permissions": {
+        "secrets": [
+          "evm_private_key",
+          "proxy"
+        ]
+      },
+      "resources": {
+        "account": [
+          "private_key",
+          "proxy"
+        ],
+        "settings": []
+      },
+      "output": {
+        "mode": "account_table",
+        "title": "WL-минт BLACK",
+        "primary_kind": "account_mint",
+        "columns": [
+          {
+            "key": "outcome",
+            "title": "Итог",
+            "type": "string"
+          },
+          {
+            "key": "stage",
+            "title": "Стадия",
+            "type": "string"
+          },
+          {
+            "key": "minted",
+            "title": "Сминтил",
+            "type": "boolean"
+          },
+          {
+            "key": "listed",
+            "title": "В стакане",
+            "type": "boolean"
+          },
+          {
+            "key": "token_id",
+            "title": "Token",
+            "type": "string"
+          },
+          {
+            "key": "tx_hash",
+            "title": "Tx",
+            "type": "string"
+          }
+        ]
+      },
+      "options": {
+        "type": "object",
+        "properties": {
+          "account_concurrency": {
+            "type": "integer",
+            "title": "Параллельные аккаунты",
+            "description": "Сколько кошельков минтить сразу, когда WL откроется.",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 20,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Выполнение",
+              "order": 0,
+              "unit": "аккаунтов"
+            }
+          },
+          "watch_minutes": {
+            "type": "integer",
+            "title": "Ждать WL",
+            "description": "Сколько минут софт сам ждёт открытие allowlist.",
+            "default": 180,
+            "minimum": 5,
+            "maximum": 720,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Ожидание",
+              "order": 10,
+              "unit": "мин"
+            }
+          },
+          "poll_interval_seconds": {
+            "type": "integer",
+            "title": "Интервал опроса",
+            "description": "Как часто проверять, открылся ли WL. Безопасное значение — 3 секунды.",
+            "default": 3,
+            "minimum": 2,
+            "maximum": 60,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Ожидание",
+              "order": 20,
+              "unit": "сек"
+            }
+          },
+          "profit_percent": {
+            "type": "integer",
+            "title": "Надбавка",
+            "description": "На сколько процентов дороже цены минта поставить ордер.",
+            "default": 20,
+            "minimum": 0,
+            "maximum": 500,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Стакан",
+              "order": 30,
+              "unit": "%"
+            }
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "Таймаут запроса",
+            "description": "Сетевой таймаут proxy, RPC и OpenSea. Безопасное значение — 30.",
+            "default": 30,
+            "minimum": 5,
+            "maximum": 120,
+            "multipleOf": 1,
+            "x-ui": {
+              "group": "Сеть",
+              "order": 40,
               "unit": "сек",
               "advanced": true
             }

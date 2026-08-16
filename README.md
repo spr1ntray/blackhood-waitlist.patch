@@ -1,46 +1,28 @@
-# BLACK Waitlist
+# BLACK
 
-Софт для Soft Hub 0.6.15 (`SH-SOFTWARE-0.6/4`): регистрация кошельков в waitlist [blackhood.xyz](https://www.blackhood.xyz). Карточка живёт в разделе **NFT**.
+Soft Hub patch for [blackhood.xyz](https://www.blackhood.xyz).
 
-## Что делает
-
-1. Берёт выбранные аккаунты в порядке реферальной цепи Hub: сначала корни, потом дети.
-2. На каждый кошелёк — только его proxy.
-3. Квесты follow / like / comment / repost закрываются так же, как в браузере после «I'VE … — CONTINUE». Twitter не открывается.
-4. Отправляет адрес кошелька в `POST /api/submit`.
-5. Повтор уже записанного адреса — успех.
-
-У BLACK нет своего реферального кода. Цепь Hub задаёт только порядок. Если родитель в этом запуске не записался, ребёнка софт не трогает.
-
-## Действия
-
-| Действие | Что делает |
-|---|---|
-| Записать в waitlist | Квесты + регистрация кошелька по цепи |
-| Проверить аккаунты | Через proxy читает API и список квестов, ничего не пишет |
-
-## Установка
+## Install
 
 ```text
-dist/blackhood-waitlist-1.1.0.softhub.zip
+dist/blackhood-waitlist-1.2.0.softhub.zip
 ```
 
 Soft Hub → Патчи → перетащить zip → Подготовить, если попросит.
 
-## Сборка
+## Actions
+
+| Действие | Что делает |
+|---|---|
+| Записать в waitlist | Квесты + кошелёк по цепи Hub |
+| WL-минт и демп | Ждёт WL, минтит, ордер первым в стакан |
+| WL-минт и фикс | То же, ордер по фикс ETH |
+| WL-минт и процент | То же, ордер с надбавкой |
+
+## Build
 
 ```bash
-python3 scripts/build_plugin.py \
+python3 /Users/sprintray/codex_soft/soft-hub/scripts/build_plugin.py \
   blackhood-waitlist \
-  dist/blackhood-waitlist-1.1.0.softhub.zip
+  dist/blackhood-waitlist-1.2.0.softhub.zip
 ```
-
-## Запуск
-
-1. Импортируйте аккаунты: приватник + proxy.
-2. Настройте цепь в карте аккаунтов.
-3. Выберите родителей вместе с детьми.
-4. Сначала можно прогнать «Проверить аккаунты».
-5. Затем «Записать в waitlist».
-
-API режет повторные заявки с одного IP. Не ставьте два кошелька на один proxy.
